@@ -1,5 +1,3 @@
-## Changes required for Windows support
-
 If you're interested in working on Windows support, here's a partial list of things you'll need to do:
 
 - Translation layer to convert internal UTF-8 to UTF-16 and back, for Win32 syscalls
