@@ -59,5 +59,5 @@ While deserializing a BSER PDU:
 
 While deserializing a BSER PDU:
 
-1. Deserialize bytestrings as `str` (Unicode strings) with the local encoding and `surrogateescape` by default. Clients can optionally use the `value_encoding` and `value_errors` parameters to opt out of this behavior.
+1. Deserialize bytestrings as `str` (Unicode strings) with the local encoding and `surrogateescape` by default. Clients can optionally use the `value_encoding` and `value_errors` parameters to change this behavior.
 2. Decode all text strings to `str` by default. Allow settings for `all_unicode` and `all_bytes`.
