@@ -55,7 +55,7 @@ As we observe changes, we'll need to log the new view of the `fileinfo` for a gi
 
 For efficiency we will likely want to write through a cache to the storage layer; there is a good chance that recently changed files will be accessed in a subsequent query, either via a subscription or via a `since`-based query from tools such as the mercurial *fsmonitor* extension.
 
-After journalling the file data, we will need to update the relevant indices
+After journalling the file data, we will need to update the relevant indices:
 
 ### All files index
 
@@ -66,22 +66,55 @@ We will use copy-on-write for this; that makes this very cheap to snapshot--basi
 
 Logically we want the recency index to be a set of `(fileid, tick)` ordered by decreasing values of `tick`.  We have some slight tension here: we want this to be cheap to update and cheap to copy.  We want to bias towards cheap to update so that we can make forward progress on consuming incoming changes with low latency.  That makes it less appealing to do copy-on-write.
 
-With that in mind, the master copy of the index could be structured similarly to our current implementation:
+We'll likely need to use some kind of Log Structured Merge structure for this stuff; we can bake a flattened copy of the index into something that is conceptually:
 
 ```
-struct recency_index_entry {
-  struct recency_index_entry *next, *prev,
-  fileid_t file_id;
-  tick_t tick;
+struct baked_index {
+   tick_t tick;  // Tick at the time this was baked
+   vector<pair<file_id, tick>> files; // The baked index
 };
 ```
 
-We will also want to maintain a `map<fileid, recency_index_entry>` to assist in updating the recency index.  Its tempting to use this as the physical backing for the all-files-index above but that would mean doing "something special" to manage the lifetime of the `recency_index_entry` structs.  I'm leaning towards just having a separate set for the all files index so that simple copy-on-write can be used for the all-files index.
+To reduce the amount of data that we need to bake into the index each time, we'd like to make a chain out of a range of baked values:
 
-So how do we copy the recency index?  The simplest approach of just copying the values into an array is an `O(number-of-observed-files)` operation and won't work very well for large repos.
+```
+struct baked_index {
+   tick_t tick;
+   vector<pair<file_id, tick>> files; // The baked index fragment
+   struct baked_index *prior;   // The index that we build on
+   // accelerator to know which file_ids are present in this index fragment
+   set<file_id> members;       
+}
+```
 
-TODO: figure this out
- 
+The nature of our data is such that the `baked_index::tick` value in the most recent index is always `>` than the `baked_index::tick` value linked to by its `prior` member.  We can exploit this to limit queries that walk backwards over the time index.  Each baked index segment is considered immutable once it has been baked.  That allows clients to own a reference to it for as long as they like without fear of hindering progress in other parts of the system.
+
+We will periodically need to merge these chains to prevent them from growing too long and bloated.  At merge time we have the opportunity to age out dead files from the index.  The merge can proceed from the the head of the list through to the tail; for the head we want to copy it into the destination struct, then for each `prior` segment, for each `files` entry, if its `file_id` is not in the `dest->members` members set, we would append it to `dest->files` and insert into `dest->members`.  The merge can happen asynchronously; the critical section is publishing the merged index as the head.  If the head at publish time has the same `tick` value as the merged data, we can just swap it out.  Otherwise we will need to either recompute the whole merge(!) or merge the new deltas and make those point back to our previous merge, and repeat until we win the race and replace the head.
+
+With all of that in mind, when processing a series of updates, we can build a new `baked_index`; each time mark a file as changed, we add it to `baked_index::members` and record the current `tick` value.  At the end of processing for a given tick we would link that item in as the head of the index.
+
+A snapshot would just addref on the current `baked_index` head for a given root.
+
+Consuming the index is then a fairly simple matter of walking it something like this:
+
+```
+tick_t since;
+
+for (index = head; index; index = index->prior) {
+   if (index->tick < since) {
+     // Data is older than the desired range
+     break;
+   }
+   for (pair in index->files) {
+     if (pair.tick < since) {
+       // Data is older than the desired range
+       break;
+     }
+     // Do something
+     apply(pair.tick, pair.fileid);
+   }
+}
+```
 
 ### Suffix Index
 
@@ -92,18 +125,24 @@ This map is a good candidate for copy-on-write.
 
 For the `path` generator we want to be able to walk portions of the directory structure.  This index is logically a `map<directory-file-id, set<fileid>>` where `directory-file-id` is just the id that corresponds to the directory name.  The set value in the map is the list of files/dirs that are directly contained within that directory.
 
-This is also a good candiate for copy-on-write.
+This is also a good candidate for copy-on-write.
 
 ### fileinfo cache
 
 We will maintain a bounded MRU cache of fileinfo objects; the cache will be keyed by `(fileid, tick)`.  A cache miss just means that the client will need to request the data from the journal.
 
+In the most common watchman use cases, the files that we just observed change will be most likely to be in the cache when a subsequent query is made (most queries are time bounded to the more recently changed items).
+
 ### Executing a query
 
 Once a client has a snapshot handle it can run an arbitrary number of queries largely uncontested by other clients.
 
-Here's how the various generators translate to this model:
+Here's how the various generators translate to this model; recall that the purpose of a generator is to yield a series of `file` data nodes that we can pass through the expression evaluator:
 
 * `since` generator just walks the snapshot of the recency index from the most recent end
-* `suffix` generator walks the snapshot copy of the suffix index mentioned above, and then walks the recency index to yield the set of `(fileid, tick)`
-* `path` generator 
+* `suffix` generator walks the suffix index for the specified suffixes
+* `path` generator would work the path index
+* `all` generator would walk the all-files index
+
+For each `file_id` yielded by the generator, the query evaluator would obtain the fileinfo from the cache and then feed the node to the expression evaluator.
+
