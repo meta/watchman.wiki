@@ -57,16 +57,11 @@ For efficiency we will likely want to write through a cache to the storage layer
 
 After journalling the file data, we will need to update the relevant indices:
 
-### All files index
-
-This is logically a `set<fileid>`.  When we observe a new file or prune out a dead file we will update this set.
-We will use copy-on-write for this; that makes this very cheap to snapshot--basically just an addref operation.
-
 ### Recency Index
 
-Logically we want the recency index to be a set of `(fileid, tick)` ordered by decreasing values of `tick`.  We have some slight tension here: we want this to be cheap to update and cheap to copy.  We want to bias towards cheap to update so that we can make forward progress on consuming incoming changes with low latency.  That makes it less appealing to do copy-on-write.
+Logically we want the recency index to be a set of `(fileid, tick)` ordered by decreasing values of `tick`.  We have some slight tension here: we want this to be cheap to update and cheap to copy.  We want to bias towards cheap to update so that we can make forward progress on consuming incoming changes with low latency.
 
-We'll likely need to use some kind of Log Structured Merge structure for this stuff; we can bake a flattened copy of the index into something that is conceptually:
+We'll likely need to use some kind of Log Structured Merge representation for this stuff; we can bake a flattened copy of the recency index into something that is conceptually:
 
 ```
 struct baked_index {
@@ -89,7 +84,9 @@ struct baked_index {
 
 The nature of our data is such that the `baked_index::tick` value in the most recent index is always `>` than the `baked_index::tick` value linked to by its `prior` member.  We can exploit this to limit queries that walk backwards over the time index.  Each baked index segment is considered immutable once it has been baked.  That allows clients to own a reference to it for as long as they like without fear of hindering progress in other parts of the system.
 
-We will periodically need to merge these chains to prevent them from growing too long and bloated.  At merge time we have the opportunity to age out dead files from the index.  The merge can proceed from the the head of the list through to the tail; for the head we want to copy it into the destination struct, then for each `prior` segment, for each `files` entry, if its `file_id` is not in the `dest->members` members set, we would append it to `dest->files` and insert into `dest->members`.  The merge can happen asynchronously; the critical section is publishing the merged index as the head.  If the head at publish time has the same `tick` value as the merged data, we can just swap it out.  Otherwise we will need to either recompute the whole merge(!) or merge the new deltas and make those point back to our previous merge, and repeat until we win the race and replace the head.
+We will periodically need to merge these chains to prevent them from growing too long and bloated.  This is particularly important for the other types of index that we'll maintain (described in sections below).  We should be able to merge the indices when we settle, so the common case should be a short chain of 1 or 2 entries.  A busy period may result in us creating longer chains, making the subsequent query a bit more expensive, but we should be able to merge that shortly afterwards when we settle.  We also have the option of using a heuristic and allowing a client to choose to preemptively merge if they are using any generator other than the `since` generator.
+
+At merge time we have the opportunity to age out dead files from the index.  The merge can proceed from the the head of the list through to the tail; for the head we want to copy it into the destination struct, then for each `prior` segment, for each `files` entry, if its `file_id` is not in the `dest->members` members set, we would append it to `dest->files` and insert into `dest->members`.  The merge can happen asynchronously; the critical section is publishing the merged index as the head.  If the head at publish time has the same `tick` value as the merged data, we can just swap it out.  Otherwise we will need to either recompute the whole merge(!) or merge the new deltas and make those point back to our previous merge, and repeat until we win the race and replace the head.
 
 With all of that in mind, when processing a series of updates, we can build a new `baked_index`; each time mark a file as changed, we add it to `baked_index::members` and record the current `tick` value.  At the end of processing for a given tick we would link that item in as the head of the index.
 
@@ -116,16 +113,70 @@ for (index = head; index; index = index->prior) {
 }
 ```
 
+### All files index
+
+This is logically a `set<fileid>`.  When we observe a new file or prune out a dead file we will update this set.
+We can take the composition of `baked_index::members` through the index chain and use that to obtain the complete list of files:
+
+```
+set<fileid> all_files;
+for (index = head; index; index = index->prior) {
+  for (fileid in index->members) {
+    all_files.insert(fileid);
+  }
+}
+```
+
 ### Suffix Index
 
 We want to maintain `map<suffix, set<fileid>>` to effectively locate all the files with a given filename suffix.
-This map is a good candidate for copy-on-write.
+
+Similar to all_files, we can accumulate deltas as we observe new files being added:
+
+```
+struct baked_index {
+   map<suffix, set<fileid>> suffixes;
+}
+```
+
+To compute the effective value of a set of suffixes:
+
+```
+set<fileid> all_files_with_suffix;
+for (index = head; index; index = index->prior) {
+  for (suffix in interesting_suffixes) {
+     for (fileid in index->suffixes[suffix]) {
+        all_files_with_suffix.insert(fileid)
+     }
+  }
+}
+```
 
 ### Path index
 
 For the `path` generator we want to be able to walk portions of the directory structure.  This index is logically a `map<directory-file-id, set<fileid>>` where `directory-file-id` is just the id that corresponds to the directory name.  The set value in the map is the list of files/dirs that are directly contained within that directory.
 
-This is also a good candidate for copy-on-write.
+For incremental updates to a given dir we will store the complete new set of contents in the paths entry.  For example, if at `tick=1` the paths index is logically:
+
+```
+paths["some/dir"] = set("foo");
+```
+
+and at `tick=2` we observe `some/dir/bar` being created, the paths index in the new `baked_index` that we produce for this tick will hold:
+
+```
+paths["some/dir"] = set("foo", "bar");
+```
+
+We'll add this structure to the baked index:
+
+```
+struct baked_index {
+    map<fileid, set<fileid>> paths;
+}
+```
+
+To compute the full paths index we would walk back over the chain and compose them together, similar to the prior examples.
 
 ### fileinfo cache
 
