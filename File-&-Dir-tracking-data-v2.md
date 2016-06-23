@@ -146,3 +146,14 @@ Here's how the various generators translate to this model; recall that the purpo
 
 For each `file_id` yielded by the generator, the query evaluator would obtain the fileinfo from the cache and then feed the node to the expression evaluator.
 
+# How do we get there?
+
+How do we incrementally switch our internal data structures over to this new model?
+
+## file_id
+
+The `file_id` is really just a smaller, cheaper placeholder for the filename string.  This is logically implemented as bi-directional map of id and string value.  The simplistic implementation to have this map be memory resident, but we may want to consider caching just the hot MRU values in RAM to keep memory usage down.
+
+In the short term, we can refactor the the `w_root_t` structure so that it maintains this mapping, and then refactor the `watchman_dir` and `watchman_file` structures so that they are keyed and otherwise use `w_fileid_t` type in place of the names.   We'll add an API for producing a `w_fileid_t` from a `w_string_t` or cstring, and also for producing a `w_string_t` from `w_fileid_t`.  We may want to also add a bulk API where we can pass in some kind of collection (perhaps in the form of the pending list) so that we can do a bulk load from storage in the case where we are using an MRU.  We can skip that in the initial work.
+
+
