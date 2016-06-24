@@ -199,12 +199,63 @@ For each `file_id` yielded by the generator, the query evaluator would obtain th
 
 # How do we get there?
 
-How do we incrementally switch our internal data structures over to this new model?
+How do we incrementally switch our internal data structures over to this new model?  It's going to be a bit awkward to holistically try this, to the high level plan is the stages below:
 
-## file_id
+## Introduce w_fileid_t and associated functions
 
 The `file_id` is really just a smaller, cheaper placeholder for the filename string.  This is logically implemented as bi-directional map of id and string value.  The simplistic implementation to have this map be memory resident, but we may want to consider caching just the hot MRU values in RAM to keep memory usage down.
 
 In the short term, we can refactor the the `w_root_t` structure so that it maintains this mapping, and then refactor the `watchman_dir` and `watchman_file` structures so that they are keyed and otherwise use `w_fileid_t` type in place of the names.   We'll add an API for producing a `w_fileid_t` from a `w_string_t` or cstring, and also for producing a `w_string_t` from `w_fileid_t`.  We may want to also add a bulk API where we can pass in some kind of collection (perhaps in the form of the pending list) so that we can do a bulk load from storage in the case where we are using an MRU.  We can skip that in the initial work.
 
+## Add fileinfo cache
 
+* Add a pluggable API for materializing a `(fileid, tick)` pair as a `watchman_file` struct
+* Obviously need to be able to publish an instance into this layer, otherwise where will the data come from?
+* We want an in-memory implementation and a sqlite based implementation (the latter is not available on win32 by default)
+* Add an MRU cache for this layer
+* The configuration for this must be configurable per-root; we will want to tune this differently for different repos and workloads
+
+These will all have unit tests as none of this will be connected to the main watchman flow at this stage.
+
+## Add the baked_index chain functions
+
+We'll want a better name than is used throughout this doc, but the steps are:
+
+* Define the chainable structure
+* Implement the reference counting
+* Snapshoting is just adding a ref to the reference count
+* Placeholder merge function
+* Implement the recency (and thus all-files) indices + merge implementation
+* Implement the suffix index + merge implementation
+* Implement the path index + merge implementation
+
+These will all have unit tests as none of this will be connected to the main watchman flow at this stage.
+
+## Plumb into the update path
+
+At this stage we can have watchman double-write to its current set of structures and the new index structure.
+
+* When we record a changed file we want to publish it to the caching layer and update the current set of indices
+* When we settle we want to run a merge on the index chain
+
+Note that this update path doesn't require the root lock to be held.
+
+## Add alternate sources for the query executor
+
+With the data being updated in both sets of data structures, we now want to be able to query either or both.
+
+* Refactor the executor so that we can provide alternate implementations of the generators that use the new index as the data source
+* Add a flag to the extended query to indicate whether we should use the new or old generators, or use both, emitting them under different keys in the result set, so that integration tests can verify the results.
+* Add similar flag/code to the subscription generator
+* Augment the test environment to compare the results
+
+Note that the new query path doesn't require that the root lock be held longer than is needed to snapshot the index.
+
+## At this point we should have a system that we can deploy to A/B test
+
+* Add a flag to turn off writing to the old data set
+* We can start to roll this out and administratively set which set of data to use as the source of truth and let it soak before we ramp up.
+
+## Final stretch
+
+After a find/fix period, we can remove the old code and associated options and tidy the code up.
